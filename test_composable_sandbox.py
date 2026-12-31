@@ -724,6 +724,13 @@ def test_env_scrub_blocks_socks_compound_secrets_and_dir_overrides(manager: Sand
 def test_win32_suspended_job_blocks_child_and_cwd_hijack(manager: SandboxManager) -> None:
     if not IS_WINDOWS:
         pytest.skip("Win32 CREATE_SUSPENDED Job Object test")
+    # Windows venv launchers spawn the base interpreter as a child process (2 PIDs);
+    # use the direct base interpreter when verifying strict max_active_processes=1.
+    direct_py = sys.executable
+    if sys.prefix != sys.base_prefix:
+        cand_py = Path(sys.base_prefix) / "python.exe"
+        if cand_py.is_file():
+            direct_py = str(cand_py)
     sb = manager.create_sandbox(budget=ResourceBudget(max_active_processes=1))
     # Dropping a bogus python.exe inside cwd must not hijack bare argv[0]='python'.
     manager.write_file(sb.sandbox_id, "python.exe", b"not_a_real_pe")
@@ -734,7 +741,7 @@ def test_win32_suspended_job_blocks_child_and_cwd_hijack(manager: SandboxManager
     rc_child = manager.exec(
         sb.sandbox_id,
         [
-            sys.executable,
+            direct_py,
             "-c",
             "import subprocess,sys; r=subprocess.run([sys.executable,'-c','print(1)'],capture_output=True); sys.exit(r.returncode)",
         ],
@@ -743,8 +750,8 @@ def test_win32_suspended_job_blocks_child_and_cwd_hijack(manager: SandboxManager
     assert rc_child.ok is False
 
     # Receipt SHA-256 changes if stdout changes across runs with identical argv.
-    rc1 = manager.exec(sb.sandbox_id, [sys.executable, "-c", "import time; print(time.time_ns())"])
-    rc2 = manager.exec(sb.sandbox_id, [sys.executable, "-c", "import time; print(time.time_ns())"])
+    rc1 = manager.exec(sb.sandbox_id, [direct_py, "-c", "import time; print(time.time_ns())"])
+    rc2 = manager.exec(sb.sandbox_id, [direct_py, "-c", "import time; print(time.time_ns())"])
     assert rc1.ok is True and rc2.ok is True
     assert rc1.receipt_sha256 != rc2.receipt_sha256
 
