@@ -1,0 +1,78 @@
+/// Clean-room policy sidecar worker in anomalyco/blood (MIT, v0.0.28 pre-alpha).
+///
+/// Isolation contract:
+/// - Invoked strictly out-of-process over JSON stdin/stdout with scrubbed CPU-only env.
+/// - No network, filesystem, or FFI capabilities required; needs only `std.sys.Stdio`.
+/// - Aligned with indexed Blood v0.0.28 `std.sys.Stdio` syntax (`io.blood` / `hello.blood`).
+/// - Status on hosts without `bloodc`: reference worker source; Python host provides
+///   deterministic fallback evaluation until `blood` v0.0.28+ is explicitly installed.
+namespace cleanroom_policy_sidecar
+
+/// Read all of stdin as UTF-8 text.
+pub fn stdin_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+priv fn add_violation(mut out: str, code: str) -> str {
+    if !out.is_empty() {
+        out.push(",")
+    }
+    out.push("\"$code\"")
+    out
+}
+
+/// Evaluate a single JSON request payload and emit a single-line JSON verdict.
+/// Never echoes raw input text or secret material back in violations.
+pub fn evaluate_request(raw: str) -> str {
+    let violations = ""
+    if raw.contains("../") || raw.contains("..\\") {
+        violations = add_violation(mut violations, "path_traversal")
+    }
+    if raw.contains("dockerd") || raw.contains("\"docker ") || raw.contains("\"docker\"") {
+        violations = add_violation(mut violations, "forbidden_docker_command")
+    }
+    if raw.contains("rm -rf /") || raw.contains("Format-Volume") || raw.contains("Clear-Disk") {
+        violations = add_violation(mut violations, "destructive_command")
+    }
+    if raw.contains("sk-") || raw.contains("ghp_") || raw.contains("github_pat_") {
+        violations = add_violation(mut violations, "secret_token_detected")
+    }
+    if raw.contains("AIza") || raw.contains("AKIA") || raw.contains("KGAT_") || raw.contains("hf_") {
+        violations = add_violation(mut violations, "secret_token_detected")
+    }
+    if raw.contains("PRIVATE KEY") {
+        violations = add_violation(mut violations, "secret_private_key_detected")
+    }
+    let allowed = if violations.is_empty() { "true" } else { "false" }
+    "{\"allowed\":$allowed,\"engine\":\"blood_cli\",\"violations\":[$violations],\"schema_version\":\"1\"}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        let req = stdin_text()?.trim()
+        std.sys.Stdio.write_out(evaluate_request(req))?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.Malformed { .. } => 1,
+    }
+}
+
+test "allows clean request" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"action\":\"exec\",\"paths\":[\"app.py\"],\"command\":\"python app.py\"}\n")
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"allowed\":true,\"engine\":\"blood_cli\",\"violations\":[],\"schema_version\":\"1\"}\n"
+    }
+}
+
+test "blocks traversal without echoing payload" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"action\":\"read\",\"paths\":[\"../secret.env\"]}\n")
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"allowed\":false")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"path_traversal\"")
+    }
+}
