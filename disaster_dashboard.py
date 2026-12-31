@@ -63,7 +63,25 @@ INDEX_HTML = """<!doctype html>
   .kpi .val { font-size: 20px; font-weight: 800; margin-top: 4px; }
   .ok { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--amber); } .cy { color: var(--cyan); }
   svg { width: 100%; height: 420px; background: #060a10; border-radius: 10px; border: 1px solid var(--border); }
-  .branch-list { display: flex; flex-direction: column; gap: 8px; max-height: 440px; overflow-y: auto; }
+  .caustic-panel {
+    margin-bottom: 12px; padding: 10px 12px; border-radius: 10px;
+    background: #080d16; border: 1px solid var(--border);
+  }
+  .caustic-hdr {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;
+  }
+  .caustic-badges { display: flex; align-items: center; gap: 6px; }
+  #causticWrap {
+    position: relative; width: 100%; height: 168px; border-radius: 8px; overflow: hidden;
+    background: #05080f; border: 1px solid var(--border);
+  }
+  #causticWrap canvas { display: block; width: 100%; height: 100%; }
+  .caustic-meta {
+    margin-top: 7px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .caustic-meta b { color: var(--text); font-weight: 700; }
+  .branch-list { display: flex; flex-direction: column; gap: 8px; max-height: 290px; overflow-y: auto; }
   .branch {
     border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: #0b111c;
     cursor: pointer; transition: border-color .15s, transform .15s;
@@ -75,6 +93,8 @@ INDEX_HTML = """<!doctype html>
   .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
   .pill.rb { background: rgba(255,59,92,.18); color: var(--red); }
   .pill.pass { background: rgba(0,229,153,.18); color: var(--green); }
+  .pill.warn { background: rgba(255,176,32,.18); color: var(--amber); }
+  .pill.cy { background: rgba(56,189,248,.16); color: var(--cyan); }
   .meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
   .banner { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #0b111c; border: 1px solid var(--border); font-size: 13px; }
 </style>
@@ -100,6 +120,22 @@ INDEX_HTML = """<!doctype html>
     <div class="banner" id="statusBanner">Loading live USGS earthquake &amp; IEEE-39 topology...</div>
   </div>
   <div class="card">
+    <div class="caustic-panel">
+      <div class="caustic-hdr">
+        <strong style="font-size:13px;">6-Fold Bessel-Snell Caustic Stability Core</strong>
+        <div class="caustic-badges">
+          <span class="pill cy" id="causticRenderer">INIT</span>
+          <span class="pill warn" id="causticState">STANDBY</span>
+        </div>
+      </div>
+      <div id="causticWrap"><canvas id="causticCanvas"></canvas></div>
+      <div class="caustic-meta" id="causticMeta">
+        <span>Symmetry m: <b id="cSym">6</b></span>
+        <span>Turbulence: <b id="cTurb">0.00</b></span>
+        <span>Grid Margin: <b id="cMargin">--</b></span>
+        <span>Rollback Snap: <b id="cSnap">--</b></span>
+      </div>
+    </div>
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
       <strong>Speculative CoW Rollback DAG</strong>
       <span class="meta" id="dagMeta"></span>
@@ -110,6 +146,429 @@ INDEX_HTML = """<!doctype html>
 </div>
 <script>
 let TOPO = null, SESS = null, ACTIVE_ID = null;
+
+function createCausticCore(wrapEl) {
+  const state = {
+    modeM: 6,
+    targetModeM: 6,
+    turb: 0.25,
+    targetTurb: 0.25,
+    focusDepth: 1.42,
+    targetDepth: 1.42,
+    prismSplit: 0.34,
+    tint: [0.35, 0.95, 1.05],
+    targetTint: [0.35, 0.95, 1.05],
+    snapPulse: 0.0,
+    phase: 0.0,
+    renderer: 'none',
+  };
+
+  function makeFreshCanvas() {
+    const old = wrapEl.querySelector('canvas');
+    if (old) old.remove();
+    const c = document.createElement('canvas');
+    c.id = 'causticCanvas';
+    wrapEl.appendChild(c);
+    return c;
+  }
+
+  let canvas = wrapEl.querySelector('canvas') || makeFreshCanvas();
+  let width = 320, height = 168;
+  let drawFrame = () => {};
+
+  function kZero(m, n) {
+    return (m + 2.0 * n - 0.5) * 1.5707963 + 1.855757 * Math.pow(m + 0.5, 1.0 / 3.0);
+  }
+
+  function initWebGL2() {
+    const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
+    if (!gl) throw new Error('no_webgl2');
+
+    const splatVS = `#version 300 es
+    precision highp float;
+    uniform float u_grid;
+    uniform float u_m;
+    uniform float u_k;
+    uniform float u_phase;
+    uniform float u_depth;
+    uniform float u_gamma;
+    uniform float u_turb;
+    uniform float u_aspect;
+    out float v_energy;
+
+    float besselProfile(float kr, float m) {
+      float x = max(kr, 1e-4);
+      float env = pow(clamp(x / (m + 1.8), 0.0, 1.0), min(m * 0.45, 2.2));
+      float asym = sqrt(2.0 / (3.14159265 * (x + 0.85))) * cos(x - 0.5 * m * 3.14159265 - 0.78539816);
+      return env * asym;
+    }
+
+    float heightField(vec2 p) {
+      float r = length(p);
+      if (r > 1.05) return 0.0;
+      float theta = atan(p.y, p.x);
+      float edge = smoothstep(1.02, 0.82, r);
+      float c1 = cos(u_phase);
+      float s1 = sin(u_phase);
+      float w1 = besselProfile(u_k * r, u_m) * cos(u_m * theta) * c1;
+      float w2 = 0.42 * besselProfile((u_k * 1.38) * r, u_m) * cos(u_m * theta + 1.5707963) * s1;
+      float w0 = 0.28 * cos(u_k * 0.72 * r) * cos(u_phase * 2.0 + 0.4);
+      float bowl = 0.22 * r * r;
+      float turb = u_turb * 0.16 * (
+        sin(p.x * 13.0 + u_phase * 3.4) * cos(p.y * 11.0 - u_phase * 2.9)
+        + 0.55 * sin(r * 19.0 - theta * 5.0 + u_phase * 4.3)
+      );
+      return (bowl + 0.27 * (w1 + w2 + w0) + turb) * edge;
+    }
+
+    void main() {
+      float id = float(gl_VertexID);
+      float ix = mod(id, u_grid);
+      float iy = floor(id / u_grid);
+      vec2 jitter = vec2(fract(id * 0.7548776662), fract(id * 0.5698402910)) - 0.5;
+      vec2 uv = ((vec2(ix, iy) + 0.5 + jitter) / u_grid) * 2.0 - 1.0;
+      float r = length(uv);
+      if (r > 0.98) {
+        gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+        gl_PointSize = 0.0;
+        v_energy = 0.0;
+        return;
+      }
+
+      float eps = 0.0055;
+      float h0 = heightField(uv);
+      float hx1 = heightField(uv + vec2(eps, 0.0));
+      float hx0 = heightField(uv - vec2(eps, 0.0));
+      float hy1 = heightField(uv + vec2(0.0, eps));
+      float hy0 = heightField(uv - vec2(0.0, eps));
+      float hxy = heightField(uv + vec2(eps, eps));
+
+      vec2 grad = vec2(hx1 - hx0, hy1 - hy0) / (2.0 * eps);
+      float hxx = (hx1 - 2.0 * h0 + hx0) / (eps * eps);
+      float hyy = (hy1 - 2.0 * h0 + hy0) / (eps * eps);
+      float hxy2 = (hxy - hx1 - hy1 + h0) / (eps * eps);
+
+      float scale = u_depth * u_gamma;
+      vec2 proj = uv - scale * grad;
+      float j00 = 1.0 - scale * hxx;
+      float j11 = 1.0 - scale * hyy;
+      float j01 = -scale * hxy2;
+      float detJ = abs(j00 * j11 - j01 * j01);
+      float focusBoost = clamp(0.20 / (detJ + 0.08), 0.16, 3.0);
+      v_energy = focusBoost * smoothstep(0.98, 0.14, r);
+
+      vec2 clip = vec2(proj.x / u_aspect, proj.y) * 0.84;
+      gl_Position = vec4(clip, 0.0, 1.0);
+      gl_PointSize = 2.1;
+    }`;
+
+    const splatFS = `#version 300 es
+    precision highp float;
+    uniform vec3 u_channel;
+    in float v_energy;
+    out vec4 outColor;
+    void main() {
+      vec2 d = gl_PointCoord - 0.5;
+      float falloff = exp(-dot(d, d) * 14.0);
+      outColor = vec4(u_channel * v_energy * falloff * 0.060, 1.0);
+    }`;
+
+    const dispVS = `#version 300 es
+    const vec2 P[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    out vec2 v_uv;
+    void main() {
+      v_uv = P[gl_VertexID] * 0.5 + 0.5;
+      gl_Position = vec4(P[gl_VertexID], 0.0, 1.0);
+    }`;
+
+    const dispFS = `#version 300 es
+    precision highp float;
+    uniform sampler2D u_tex;
+    uniform vec2 u_res;
+    uniform vec3 u_tint;
+    uniform float u_pulse;
+    in vec2 v_uv;
+    out vec4 outColor;
+    void main() {
+      vec2 px = 1.0 / max(u_res, vec2(1.0));
+      vec3 c = texture(u_tex, v_uv).rgb * 0.54;
+      c += (texture(u_tex, v_uv + vec2(px.x, 0.0)).rgb
+          + texture(u_tex, v_uv - vec2(px.x, 0.0)).rgb
+          + texture(u_tex, v_uv + vec2(0.0, px.y)).rgb
+          + texture(u_tex, v_uv - vec2(0.0, px.y)).rgb) * 0.085;
+      c += (texture(u_tex, v_uv + px * 2.0).rgb
+          + texture(u_tex, v_uv - px * 2.0).rgb
+          + texture(u_tex, v_uv + vec2(px.x, -px.y) * 2.0).rgb
+          + texture(u_tex, v_uv + vec2(-px.x, px.y) * 2.0).rgb) * 0.035;
+
+      vec2 p = v_uv * 2.0 - 1.0;
+      float bgGrad = exp(-dot(p, p) * 1.65) * 0.075;
+      vec3 col = vec3(0.018, 0.024, 0.038) + u_tint * bgGrad + c * u_tint * (1.0 + u_pulse * 0.45);
+      col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+      col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.15));
+      outColor = vec4(col, 1.0);
+    }`;
+
+    function compile(type, src) {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        const msg = gl.getShaderInfoLog(sh) || 'shader_compile_error';
+        gl.deleteShader(sh);
+        throw new Error(msg);
+      }
+      return sh;
+    }
+
+    function link(vsSrc, fsSrc) {
+      const prog = gl.createProgram();
+      const vs = compile(gl.VERTEX_SHADER, vsSrc);
+      const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        const msg = gl.getProgramInfoLog(prog) || 'program_link_error';
+        gl.deleteProgram(prog);
+        throw new Error(msg);
+      }
+      return prog;
+    }
+
+    const splatProg = link(splatVS, splatFS);
+    const dispProg = link(dispVS, dispFS);
+    const extFloat = gl.getExtension('EXT_color_buffer_float');
+    const fbo = gl.createFramebuffer();
+    const tex = gl.createTexture();
+
+    const uLoc = {
+      grid: gl.getUniformLocation(splatProg, 'u_grid'),
+      m: gl.getUniformLocation(splatProg, 'u_m'),
+      k: gl.getUniformLocation(splatProg, 'u_k'),
+      phase: gl.getUniformLocation(splatProg, 'u_phase'),
+      depth: gl.getUniformLocation(splatProg, 'u_depth'),
+      gamma: gl.getUniformLocation(splatProg, 'u_gamma'),
+      turb: gl.getUniformLocation(splatProg, 'u_turb'),
+      aspect: gl.getUniformLocation(splatProg, 'u_aspect'),
+      channel: gl.getUniformLocation(splatProg, 'u_channel'),
+    };
+    const dLoc = {
+      tex: gl.getUniformLocation(dispProg, 'u_tex'),
+      res: gl.getUniformLocation(dispProg, 'u_res'),
+      tint: gl.getUniformLocation(dispProg, 'u_tint'),
+      pulse: gl.getUniformLocation(dispProg, 'u_pulse'),
+    };
+
+    function resizeGL() {
+      const rect = wrapEl.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      width = Math.max(64, Math.floor((rect.width || 360) * dpr));
+      height = Math.max(64, Math.floor((rect.height || 168) * dpr));
+      canvas.width = width;
+      canvas.height = height;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (extFloat) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+    window.addEventListener('resize', resizeGL);
+    resizeGL();
+
+    const GRID = 160;
+    state.renderer = 'webgl2';
+    drawFrame = () => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.viewport(0, 0, width, height);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.useProgram(splatProg);
+
+      const mVal = Math.max(3, Math.round(state.modeM));
+      const kVal = kZero(mVal, 1);
+      gl.uniform1f(uLoc.grid, GRID);
+      gl.uniform1f(uLoc.m, state.modeM);
+      gl.uniform1f(uLoc.k, kVal);
+      gl.uniform1f(uLoc.phase, state.phase);
+      gl.uniform1f(uLoc.depth, state.focusDepth);
+      gl.uniform1f(uLoc.turb, state.turb);
+      gl.uniform1f(uLoc.aspect, width / height);
+
+      const disp = state.prismSplit * 0.085;
+      const bands = [
+        { g: 0.250 - disp, col: [1.05, 0.24, 0.06] },
+        { g: 0.254,        col: [0.22, 1.00, 0.24] },
+        { g: 0.258 + disp, col: [0.10, 0.34, 1.15] },
+      ];
+      for (const b of bands) {
+        gl.uniform1f(uLoc.gamma, b.g);
+        gl.uniform3fv(uLoc.channel, b.col);
+        gl.drawArrays(gl.POINTS, 0, GRID * GRID);
+      }
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, width, height);
+      gl.disable(gl.BLEND);
+      gl.useProgram(dispProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.uniform1i(dLoc.tex, 0);
+      gl.uniform2f(dLoc.res, width, height);
+      gl.uniform3fv(dLoc.tint, state.tint);
+      gl.uniform1f(dLoc.pulse, state.snapPulse);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    };
+  }
+
+  function initCanvas2DFallback() {
+    canvas = makeFreshCanvas();
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      state.renderer = 'unavailable';
+      drawFrame = () => {};
+      return;
+    }
+    function resize2D() {
+      const rect = wrapEl.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      width = Math.max(64, Math.floor((rect.width || 360) * dpr));
+      height = Math.max(64, Math.floor((rect.height || 168) * dpr));
+      canvas.width = width;
+      canvas.height = height;
+    }
+    window.addEventListener('resize', resize2D);
+    resize2D();
+    state.renderer = 'canvas2d';
+    drawFrame = () => {
+      ctx.fillStyle = '#05080f';
+      ctx.fillRect(0, 0, width, height);
+      const cx = width * 0.5, cy = height * 0.5;
+      const baseR = Math.min(width, height) * 0.36;
+      const rCol = Math.min(255, Math.round(state.tint[0] * 195));
+      const gCol = Math.min(255, Math.round(state.tint[1] * 195));
+      const bCol = Math.min(255, Math.round(state.tint[2] * 195));
+      const m = Math.max(3, state.modeM);
+      const glow = ctx.createRadialGradient(cx, cy, baseR * 0.08, cx, cy, baseR * 1.45);
+      glow.addColorStop(0, `rgba(${rCol},${gCol},${bCol},${(0.28 + state.snapPulse * 0.28).toFixed(3)})`);
+      glow.addColorStop(1, 'rgba(5,8,15,0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, width, height);
+
+      for (let ring = 0; ring < 3; ring++) {
+        ctx.beginPath();
+        const segs = 128;
+        const ringScale = 0.52 + ring * 0.26;
+        for (let i = 0; i <= segs; i++) {
+          const th = (i / segs) * Math.PI * 2;
+          const wave = Math.cos(m * th + state.phase * (ring % 2 === 0 ? 1 : -0.7));
+          const fracture = state.turb * 0.32 * Math.sin(13 * th + state.phase * 4.2 + ring);
+          const rr = baseR * ringScale * (1.0 + 0.22 * wave + fracture);
+          const x = cx + Math.cos(th) * rr;
+          const y = cy + Math.sin(th) * rr;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = `rgba(${rCol},${gCol},${bCol},${(0.88 - ring * 0.22).toFixed(2)})`;
+        ctx.lineWidth = ring === 0 ? 2.1 : 1.4;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.max(3, baseR * (0.14 + state.snapPulse * 0.06)), 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(255,255,255,${(0.65 + state.snapPulse * 0.35).toFixed(2)})`;
+      ctx.fill();
+    };
+  }
+
+  try {
+    initWebGL2();
+  } catch (_) {
+    initCanvas2DFallback();
+  }
+
+  const badge = document.getElementById('causticRenderer');
+  if (badge) badge.textContent = state.renderer.toUpperCase();
+
+  let lastT = performance.now();
+  function tick(now) {
+    const dt = Math.min(0.05, (now - lastT) * 0.001);
+    lastT = now;
+    const rate = state.turb < state.targetTurb ? 5.5 : 8.5;
+    const k = 1.0 - Math.exp(-dt * rate);
+    state.modeM += (state.targetModeM - state.modeM) * k;
+    state.turb += (state.targetTurb - state.turb) * k;
+    state.focusDepth += (state.targetDepth - state.focusDepth) * k;
+    for (let i = 0; i < 3; i++) state.tint[i] += (state.targetTint[i] - state.tint[i]) * k;
+    state.snapPulse = Math.max(0.0, state.snapPulse - dt * 2.2);
+    state.phase += dt * (0.9 + state.turb * 2.6);
+    drawFrame();
+    const cTurb = document.getElementById('cTurb');
+    if (cTurb) cTurb.textContent = state.turb.toFixed(2);
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+
+  return function update(ev, title, rbMs) {
+    if (!ev) return;
+    const stEl = document.getElementById('causticState');
+    const cSym = document.getElementById('cSym');
+    const cMargin = document.getElementById('cMargin');
+    const cSnap = document.getElementById('cSnap');
+
+    let stateText = 'EQUILIBRIUM';
+    let pillCls = 'pill pass';
+    let marginText = '--';
+    if (!ev.converged) {
+      state.targetTurb = 0.95;
+      state.targetModeM = 5;
+      state.targetDepth = 2.05;
+      state.targetTint = [1.35, 0.24, 0.28];
+      state.prismSplit = 0.85;
+      stateText = 'A3 CUSP FRACTURE / BLACKOUT';
+      pillCls = 'pill rb';
+      marginText = 'COLLAPSE';
+    } else if (!ev.passed) {
+      const psiPenalty = (ev.water && ev.water.hospital_pressure_psi < 20) ? 0.20 : 0.0;
+      const ov = Number(ev.overloaded_lines_count || 1);
+      state.targetTurb = Math.min(0.88, 0.32 + 0.14 * ov + psiPenalty);
+      state.targetModeM = 6;
+      state.targetDepth = 1.72;
+      state.targetTint = [1.28, 0.68, 0.18];
+      state.prismSplit = 0.56;
+      stateText = 'CAUSTIC STRESS / ROLLBACK';
+      pillCls = 'pill warn';
+      marginText = `${Math.max(0, Math.round(100 - (ev.max_line_loading_pct || 100)))}%`;
+    } else {
+      state.targetTurb = 0.0;
+      state.targetModeM = 6;
+      state.targetDepth = 1.40;
+      state.targetTint = [0.22, 1.18, 0.88];
+      state.prismSplit = 0.26;
+      state.turb = 0.0;
+      state.snapPulse = 1.0;
+      stateText = rbMs != null ? `LOCKED (${rbMs} ms ROLLBACK)` : '6-FOLD EQUILIBRIUM LOCKED';
+      pillCls = 'pill pass';
+      marginText = `${Math.max(0, Math.round(100 - (ev.max_line_loading_pct || 0)))}%`;
+    }
+    if (stEl) { stEl.className = pillCls; stEl.textContent = stateText; }
+    if (cSym) cSym.textContent = String(state.targetModeM);
+    if (cMargin) cMargin.textContent = marginText;
+    if (cSnap) cSnap.textContent = rbMs != null ? `${rbMs} ms` : (ev.passed ? '0.0 ms LOCK' : 'PENDING');
+  };
+}
+
+const updateCausticCore = createCausticCore(document.getElementById('causticWrap'));
 
 function renderMap(ev, title, rbMs) {
   if (!TOPO || !ev) return;
@@ -149,6 +608,7 @@ function renderMap(ev, title, rbMs) {
   document.getElementById('kRb').textContent = rbMs != null ? `${rbMs} ms` : (ev.passed ? 'COMMIT READY' : 'BASELINE');
   document.getElementById('statusBanner').innerHTML =
     `<strong>${title}</strong> &bull; Score: <strong>${ev.safety_score}</strong> &bull; Max Line: <strong>${ev.max_line_loading_pct}%</strong> &bull; Min V: <strong>${ev.min_bus_vm_pu} pu</strong> &bull; Hazmat Bus 11: <strong>${ev.hazmat && ev.hazmat.safe ? 'SAFE' : 'BREACH'}</strong>`;
+  updateCausticCore(ev, title, rbMs);
 }
 
 function renderBranches() {
@@ -335,7 +795,10 @@ def run_selftest() -> int:
         th.start()
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
-                assert r.status == 200 and b"ROLLBACK FOR" in r.read()
+                html = r.read()
+                assert r.status == 200 and b"ROLLBACK FOR" in html
+                assert b"causticCanvas" in html and b"updateCausticCore" in html
+                assert b"https://" not in html and b"http://" not in html
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/topology", timeout=5) as r:
                 topo = json.loads(r.read())
                 assert len(topo["nodes"]) == 39 and len(topo["edges"]) == 35
