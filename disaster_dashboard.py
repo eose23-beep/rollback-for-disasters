@@ -17,6 +17,7 @@ import hashlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -677,9 +678,22 @@ function renderBranches() {
     div.onclick = () => { ACTIVE_ID = b.plan_id; renderMap(b.eval, b.title, b.rollback_ms); renderBranches(); };
     list.appendChild(div);
   });
-  document.getElementById('dagMeta').textContent = `${SESS.scenario.title} | ${SESS.metrics.rolled_back_count}/${SESS.metrics.branches_tested} rolled back`;
+  document.getElementById('dagMeta').textContent = `${SESS.scenario.title} | ${SESS.metrics.rolled_back_count}/${SESS.metrics.branches_tested} rolled back | ${SESS.planner_mode || 'local'}`;
   document.getElementById('btnPromote').disabled = !SESS.winner_plan_id;
 }
+
+async function initIntakeCapabilities() {
+  try {
+    const eop = await (await fetch('/api/eop')).json();
+    const chk = document.getElementById('chkGemini');
+    const badge = document.getElementById('intakeModeBadge');
+    if (eop && eop.live_gemini_available) {
+      if (chk) chk.checked = true;
+      if (badge) badge.textContent = `LIVE GEMINI READY (${eop.default_gemini_model || 'gemini-3.5-flash-lite'})`;
+    }
+  } catch (_) {}
+}
+initIntakeCapabilities();
 
 async function replaySequence() {
   if (!SESS) return;
@@ -865,19 +879,20 @@ class DisasterStateStore:
                 image_bytes = decode_base64_payload(raw_b64)
             except Exception as exc:
                 raise ValueError(f"invalid base64 image payload: {exc}") from exc
+        use_live = bool(req.get("use_live_gemini", False)) and not self.offline
         spec = extract_fault_spec(
             transcript=str(req.get("transcript") or ""),
             image_bytes=image_bytes,
             filename=str(req.get("filename") or ""),
             mime_type=str(req.get("mime_type") or ""),
             preset=str(req.get("preset") or ""),
-            use_live_gemini=bool(req.get("use_live_gemini", False)) and not self.offline,
+            use_live_gemini=use_live,
         )
         with self._lock:
             sess = run_disaster_rollback_session(
                 live_usgs=not self.offline,
                 live_pubchem=not self.offline,
-                live_gemini=False,
+                live_gemini=use_live,
                 custom_fault_spec=spec,
             )
             self._latest_session = sess
@@ -934,7 +949,16 @@ def make_server(host: str, port: int, store: DisasterStateStore) -> ThreadingHTT
             elif self.path == "/api/session":
                 self._send_json(HTTPStatus.OK, store.get_or_run_session(force_rerun=False))
             elif self.path == "/api/eop":
-                self._send_json(HTTPStatus.OK, {"eop_id": "EOP-SEISMIC-39", "sections": EOP_SECTIONS, "presets": list(SAMPLE_INCIDENT_PRESETS.keys())})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "eop_id": "EOP-SEISMIC-39",
+                        "sections": EOP_SECTIONS,
+                        "presets": list(SAMPLE_INCIDENT_PRESETS.keys()),
+                        "live_gemini_available": bool(os.environ.get("GEMINI_API_KEY", "").strip()) and not store.offline,
+                        "default_gemini_model": os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+                    },
+                )
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 

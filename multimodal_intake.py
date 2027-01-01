@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw
@@ -352,8 +353,9 @@ def extract_fault_spec(
             from google.genai import types
 
             client = genai.Client(api_key=api_key)
-            model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+            model_name = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
             eop_text = "\n".join(f"- {k}: {v['rule']}" for k, v in EOP_SECTIONS.items())
+            t_gem = time.perf_counter()
             parts: List[Any] = [
                 (
                     "You are an emergency infrastructure triage parser for an IEEE 39-bus power grid, "
@@ -384,14 +386,18 @@ def extract_fault_spec(
                     temperature=0.1,
                 ),
             )
+            gem_ms = round((time.perf_counter() - t_gem) * 1000.0, 1)
             raw_txt = (resp.text or "").strip()
             if raw_txt.startswith("```"):
                 raw_txt = raw_txt.split("\n", 1)[1].rsplit("```", 1)[0].strip()
             parsed = json.loads(raw_txt)
             if isinstance(parsed, dict):
+                vt = dict(vision_telemetry)
+                vt["gemini_latency_ms"] = gem_ms
+                vt["gemini_model"] = model_name
                 return _clamp_fault_spec(
                     parsed,
-                    vision_telemetry=vision_telemetry,
+                    vision_telemetry=vt,
                     source_mode=f"live_gemini:{model_name}",
                     incident_id=incident_id,
                 )

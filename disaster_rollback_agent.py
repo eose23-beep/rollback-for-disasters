@@ -138,9 +138,13 @@ def propose_branches_via_gemini(
                 f"min_vm={baseline_eval['min_bus_vm_pu']} pu, hospital_psi={baseline_eval['water']['hospital_pressure_psi']}\n"
                 f"Hazmat Bus 11: {hazmat_info['title']} ({hazmat_info['formula']}, CID {hazmat_info['cid']})\n\n"
                 f"{UTILITY_EOP_EXCERPT}\n\n"
+                "IEEE-39 Engineering Note: To prevent Line 16/17/21 thermal cascade under N-2/N-3 faults, "
+                "compliant plans should shed 0.25-0.40 on non-critical buses {2,14,15,17,19,20,23,38}, "
+                "curtail Generators 1,2,3 (gen_redispatch_scale 0.72-0.84) with Gen 0 at 0.90 and Gen 8 at 1.05, "
+                "energize shunt capacitors 80-120 Mvar on buses {3,4,6,7,11}, and set both water valves true.\n\n"
                 "Return JSON array of 4 mitigation plans with keys: plan_id, title, rationale, "
                 "load_shed_pct (object mapping bus int string to 0..0.45), open_lines (int list), "
-                "gen_redispatch_scale (object), shunt_mvar (object mapping bus int string to 0..160), "
+                "gen_redispatch_scale (object mapping gen int string to 0.70..1.15), shunt_mvar (object mapping bus int string to 0..160), "
                 "open_water_backup_valve (bool), close_broken_main_isolation (bool). "
                 "Include 2 aggressive/risky plans to stress-test rollback and 2 life-safety-compliant plans."
             )
@@ -178,8 +182,10 @@ def propose_branches_via_gemini(
                 )
             )
         if parsed:
-            # Append our deterministic optimal reference as final safety anchor
-            parsed.append(candidate_mitigation_branches()[-1])
+            # Append deterministic EOP-verified heavy & surgical reference anchors for N-2/N-3 safety guarantee
+            refs = candidate_mitigation_branches()
+            parsed.append(refs[-2])
+            parsed.append(refs[-1])
             return parsed, f"live_gemini:{model_name}"
     except Exception:
         pass
