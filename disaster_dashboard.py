@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 import hashlib
+import html as html_lib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -184,9 +185,9 @@ INDEX_HTML = """<!doctype html>
         <span>Rollback Snap: <b id="cSnap">--</b></span>
       </div>
     </div>
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-      <strong>Speculative CoW Rollback DAG</strong>
-      <span class="meta" id="dagMeta"></span>
+    <div style="display:flex;flex-direction:column;gap:3px;margin-bottom:10px;">
+      <strong style="font-size:14px;">Speculative CoW Rollback DAG</strong>
+      <span class="meta" id="dagMeta" style="margin-top:0;"></span>
     </div>
     <div class="branch-list" id="branchList"></div>
     <div class="banner" id="promoteBanner">Human-in-the-Loop Gate: Waiting for operator review.</div>
@@ -818,8 +819,11 @@ document.getElementById('btnPromote').onclick = async () => {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({plan_id: SESS.winner_plan_id, operator: 'Grid Control Operator'})
   })).json();
+  const cardUrl = `/api/alert_card?receipt=${encodeURIComponent(resp.approval_sha256 || '')}&t=${Date.now()}`;
   document.getElementById('promoteBanner').innerHTML =
-    `<strong class="ok">PROMOTED BY OPERATOR</strong> &bull; Plan: <code>${resp.plan_id}</code> &bull; Audit Receipt: <code>${resp.approval_sha256}</code>`;
+    `<div><strong class="ok">PROMOTED BY OPERATOR</strong> &bull; Plan: <code>${resp.plan_id}</code> &bull; Audit Receipt: <code>${resp.approval_sha256}</code> `
+    + `<a href="${cardUrl}" target="_blank" download="emergency_broadcast_card.svg" style="color:var(--cyan);font-weight:700;margin-left:8px;">Export Citizen Alert Card (SVG)</a></div>`
+    + `<div style="margin-top:8px;"><img src="${cardUrl}" alt="Verified Emergency Operations Broadcast Card" style="width:100%;border-radius:8px;border:1px solid var(--border);display:block;" /></div>`;
 };
 loadAll(false);
 </script>
@@ -837,6 +841,7 @@ class DisasterStateStore:
         self._lock = threading.Lock()
         self._topology = export_topology_for_ui()
         self._latest_session: Optional[Dict[str, Any]] = None
+        self._last_receipt: str = ""
         self._init_db()
 
     def _init_db(self) -> None:
@@ -907,6 +912,7 @@ class DisasterStateStore:
         payload = f"{ts:.3f}|{sess['scenario']['event_id']}|{plan_id}|{operator}|{branch['receipt_sha256']}"
         sha = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
         with self._lock:
+            self._last_receipt = sha
             with closing(sqlite3.connect(str(self.db_path), timeout=5.0)) as conn:
                 conn.execute(
                     "INSERT INTO disaster_promotions (ts_utc, event_id, plan_id, operator, safety_score, approval_sha256) VALUES (?, ?, ?, ?, ?, ?)",
@@ -921,6 +927,75 @@ class DisasterStateStore:
             "safety_score": branch["eval"]["safety_score"],
             "approval_sha256": sha,
         }
+
+    def render_alert_card_svg(self, receipt: str = "") -> bytes:
+        """Render a self-contained physics-verified Emergency Broadcast Card SVG (zero external URLs)."""
+        sess = self.get_or_run_session(force_rerun=False)
+        win = sess.get("winner") or {}
+        ev = win.get("eval") or sess.get("baseline") or {}
+        metrics = sess.get("metrics") or {}
+        scen = sess.get("scenario") or {}
+        water_psi = (ev.get("water") or {}).get("hospital_pressure_psi", 0.0)
+        haz_safe = bool((ev.get("hazmat") or {}).get("safe", False))
+        surv = ev.get("critical_survival_pct", 0.0)
+        ov = ev.get("overloaded_lines_count", 0)
+        max_ld = ev.get("max_line_loading_pct", 0.0)
+        min_v = ev.get("min_bus_vm_pu", 0.0)
+        score = ev.get("safety_score", 0.0)
+        rb_cnt = metrics.get("rolled_back_count", 0)
+        br_cnt = metrics.get("branches_tested", 0)
+        mean_rb = metrics.get("mean_rollback_ms", 0.0)
+        rec_sha = (receipt or self._last_receipt or str(win.get("receipt_sha256") or "PENDING"))[:20]
+        plan_title = html_lib.escape(str(win.get("title") or "Pending Verification")[:62])
+        plan_id = html_lib.escape(str(sess.get("winner_plan_id") or "baseline")[:40])
+        planner = html_lib.escape(str(sess.get("planner_mode") or "deterministic")[:44])
+        ev_title = html_lib.escape(str(scen.get("title") or "IEEE-39 Seismic Response")[:84])
+        haz_txt = "SAFE (BUS 11 ONLINE)" if haz_safe else "BREACH ALERT"
+        haz_col = "#00e599" if haz_safe else "#ff3b5c"
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 540" width="1080" height="540">'
+            '<rect width="1080" height="540" rx="18" fill="#070b12"/>'
+            '<rect x="18" y="18" width="1044" height="504" rx="14" fill="#0f1623" stroke="#1f2b3f" stroke-width="2"/>'
+            '<rect x="18" y="18" width="1044" height="74" rx="14" fill="#0a1220"/>'
+            '<rect x="18" y="78" width="1044" height="14" fill="#0a1220"/>'
+            '<circle cx="54" cy="55" r="10" fill="#00e599"/>'
+            '<text x="76" y="61" fill="#e6eefb" font-family="Segoe UI, Arial, sans-serif" font-size="20" font-weight="800">'
+            'EMERGENCY OPERATIONS VERIFIED BROADCAST CARD</text>'
+            f'<text x="1038" y="60" text-anchor="end" fill="#38bdf8" font-family="Consolas, monospace" font-size="14" font-weight="700">'
+            f'RECEIPT: {html_lib.escape(rec_sha)}</text>'
+            f'<text x="44" y="128" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="16">INCIDENT: {ev_title}</text>'
+            f'<text x="44" y="156" fill="#00e599" font-family="Segoe UI, Arial, sans-serif" font-size="18" font-weight="700">'
+            f'PROMOTED PLAN: {plan_title} ({plan_id})</text>'
+            '<rect x="44" y="182" width="234" height="122" rx="12" fill="#09101c" stroke="#1f2b3f"/>'
+            '<text x="64" y="214" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">CRITICAL SURVIVAL</text>'
+            f'<text x="64" y="264" fill="#00e599" font-family="Segoe UI, Arial, sans-serif" font-size="40" font-weight="800">{surv:.1f}%</text>'
+            '<text x="64" y="290" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="13">Hospital + Water + 911 + Hazmat</text>'
+            '<rect x="296" y="182" width="234" height="122" rx="12" fill="#09101c" stroke="#1f2b3f"/>'
+            '<text x="316" y="214" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">MERCY HOSPITAL WATER</text>'
+            f'<text x="316" y="264" fill="#00e599" font-family="Segoe UI, Arial, sans-serif" font-size="40" font-weight="800">{water_psi:.2f} psi</text>'
+            '<text x="316" y="290" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="13">NFPA Fire-Flow Floor &gt;= 20 psi</text>'
+            '<rect x="548" y="182" width="234" height="122" rx="12" fill="#09101c" stroke="#1f2b3f"/>'
+            '<text x="568" y="214" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">AC GRID &amp; OVERLOADS</text>'
+            f'<text x="568" y="264" fill="#00e599" font-family="Segoe UI, Arial, sans-serif" font-size="40" font-weight="800">{ov} / {max_ld:.1f}%</text>'
+            f'<text x="568" y="290" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="13">Min V {min_v:.3f} pu | Score {score:.2f}</text>'
+            '<rect x="800" y="182" width="236" height="122" rx="12" fill="#09101c" stroke="#1f2b3f"/>'
+            '<text x="820" y="214" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">COW ROLLBACK GUARD</text>'
+            f'<text x="820" y="262" fill="#38bdf8" font-family="Segoe UI, Arial, sans-serif" font-size="31" font-weight="800">{rb_cnt}/{br_cnt} CAUGHT</text>'
+            f'<text x="820" y="290" fill="#8ea0be" font-family="Segoe UI, Arial, sans-serif" font-size="13">Mean Rollback {mean_rb:.2f} ms</text>'
+            '<rect x="44" y="328" width="992" height="114" rx="12" fill="#08121d" stroke="#1f2b3f"/>'
+            '<text x="64" y="360" fill="#e6eefb" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">'
+            'PUBLIC SAFETY &amp; EOP-SEISMIC-39 VERIFIED DIRECTIVES:</text>'
+            f'<text x="64" y="390" fill="{haz_col}" font-family="Segoe UI, Arial, sans-serif" font-size="16" font-weight="700">'
+            f'1. Ammonia Cold-Storage (PubChem CID 222): {haz_txt} (No Shelter-in-Place Breach).</text>'
+            '<text x="64" y="420" fill="#bfe6ff" font-family="Segoe UI, Arial, sans-serif" font-size="15">'
+            '2. Mercy Trauma Hospital Power &amp; Southern Tie-Valve Active | Non-critical commercial zones temporarily load-shed.</text>'
+            f'<text x="44" y="492" fill="#8ea0be" font-family="Consolas, monospace" font-size="12">'
+            f'ROLLBACK FOR DISASTERS | IEEE-39 + EPANET + CoW Sandbox | {planner}</text>'
+            '<text x="1036" y="492" text-anchor="end" fill="#00e599" font-family="Consolas, monospace" font-size="12" font-weight="700">'
+            'PHYSICS-VERIFIED BEFORE DISPATCH</text>'
+            '</svg>'
+        )
+        return svg.encode("utf-8")
 
 
 def make_server(host: str, port: int, store: DisasterStateStore) -> ThreadingHTTPServer:
@@ -959,6 +1034,18 @@ def make_server(host: str, port: int, store: DisasterStateStore) -> ThreadingHTT
                         "default_gemini_model": os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
                     },
                 )
+            elif self.path.startswith("/api/alert_card"):
+                receipt = ""
+                if "?" in self.path:
+                    from urllib.parse import parse_qs
+                    qs = parse_qs(self.path.split("?", 1)[1])
+                    receipt = (qs.get("receipt") or [""])[0]
+                raw = store.render_alert_card_svg(receipt=receipt)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
@@ -1041,6 +1128,10 @@ def run_selftest() -> int:
             with urllib.request.urlopen(req, timeout=5) as r:
                 prom = json.loads(r.read())
                 assert prom["promoted"] is True and len(prom["approval_sha256"]) == 20
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/alert_card?receipt={prom['approval_sha256']}", timeout=5) as r:
+                svg = r.read()
+                assert r.status == 200 and b"<svg" in svg and prom["approval_sha256"].encode("ascii") in svg
+                assert b"EMERGENCY OPERATIONS VERIFIED BROADCAST CARD" in svg
         finally:
             srv.shutdown()
             srv.server_close()

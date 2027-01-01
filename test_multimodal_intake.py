@@ -127,6 +127,27 @@ def test_http_intake_and_eop_endpoints_with_promote_gate():
             with urllib.request.urlopen(prom_req, timeout=5) as r:
                 prom = json.loads(r.read())
                 assert prom["promoted"] is True and len(prom["approval_sha256"]) == 20
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/alert_card?receipt={prom['approval_sha256']}",
+                timeout=5,
+            ) as r:
+                ctype = r.headers.get("Content-Type", "")
+                svg = r.read().decode("utf-8")
+                assert r.status == 200 and "image/svg+xml" in ctype
+                assert "EMERGENCY OPERATIONS VERIFIED BROADCAST CARD" in svg
+                assert prom["approval_sha256"] in svg
+                assert "100.0%" in svg and "71.92 psi" in svg
+                assert "SAFE (BUS 11 ONLINE)" in svg
+
+            # Verify query-string receipt escaping blocks raw SVG/script injection
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/alert_card?receipt=%3Cscript%3Ealert(1)%3C/script%3E",
+                timeout=5,
+            ) as r:
+                svg_esc = r.read().decode("utf-8")
+                assert "<script>" not in svg_esc
+                assert "&lt;script&gt;" in svg_esc
         finally:
             srv.shutdown()
             srv.server_close()

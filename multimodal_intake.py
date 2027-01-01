@@ -469,11 +469,19 @@ def extract_fault_spec(
     )
 
 
+def _trim_words(text: str, limit: int = 96) -> str:
+    s = " ".join((text or "").split())
+    if len(s) <= limit:
+        return s
+    cut = s[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or s[:limit]) + "..."
+
+
 def apply_fault_spec_to_scenario(base: DisasterScenario, spec: FaultSpec) -> DisasterScenario:
     """Apply an extracted multimodal FaultSpec onto a DisasterScenario for real AC/water simulation."""
     return DisasterScenario(
         event_id=f"{base.event_id}_{spec.incident_id}",
-        title=f"{spec.severity_label} | {spec.summary[:72]}",
+        title=f"{spec.severity_label} | {_trim_words(spec.summary, 96)}",
         magnitude=base.magnitude,
         pga_g=base.pga_g,
         tripped_lines=tuple(spec.tripped_lines),
