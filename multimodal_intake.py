@@ -176,7 +176,8 @@ def analyze_image_features(image_bytes: bytes) -> Dict[str, Any]:
             fmt = str(raw_im.format or "UNKNOWN")
             w, h = raw_im.size
             im = raw_im.convert("RGB").resize((64, 64))
-            pixels = list(im.getdata())
+            get_flat = getattr(im, "get_flattened_data", None)
+            pixels = list(get_flat()) if callable(get_flat) else list(im.getdata())
     except Exception as exc:
         return {
             "parsed": False,
