@@ -27,6 +27,13 @@ import urllib.request
 
 from disaster_rollback_agent import run_disaster_rollback_session
 from disaster_twin import export_topology_for_ui
+from multimodal_intake import (
+    EOP_SECTIONS,
+    SAMPLE_INCIDENT_PRESETS,
+    decode_base64_payload,
+    extract_fault_spec,
+    generate_sample_incident_png,
+)
 
 INDEX_HTML = """<!doctype html>
 <html lang="en">
@@ -97,6 +104,23 @@ INDEX_HTML = """<!doctype html>
   .pill.cy { background: rgba(56,189,248,.16); color: var(--cyan); }
   .meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
   .banner { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #0b111c; border: 1px solid var(--border); font-size: 13px; }
+  .intake-card {
+    margin-top: 12px; padding: 12px 14px; border-radius: 10px;
+    background: #09101c; border: 1px solid var(--border);
+  }
+  .intake-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .intake-input {
+    flex: 1; min-width: 240px; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: #060a10; color: var(--text); font-size: 13px;
+  }
+  .intake-btn-sm { padding: 6px 10px; font-size: 11px; }
+  .fault-json {
+    margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: #05080f;
+    border: 1px solid var(--border); font-family: ui-monospace, Consolas, monospace;
+    font-size: 11px; color: #bfe6ff; max-height: 118px; overflow-y: auto; white-space: pre-wrap;
+  }
+  .eop-list { margin-top: 6px; font-size: 11px; color: var(--muted); line-height: 1.45; }
+  .eop-list code { color: var(--green); }
 </style>
 </head>
 <body>
@@ -118,6 +142,29 @@ INDEX_HTML = """<!doctype html>
     </div>
     <svg id="gridSvg" viewBox="0 0 1000 600"></svg>
     <div class="banner" id="statusBanner">Loading live USGS earthquake &amp; IEEE-39 topology...</div>
+    <div class="intake-card" id="intakePanel">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <strong style="font-size:13px;">Multimodal Field Intake (Voice + Damage Photo &rarr; FaultSpec JSON)</strong>
+        <span class="pill cy" id="intakeModeBadge">READY</span>
+      </div>
+      <div class="intake-row">
+        <input class="intake-input" id="voiceInput" type="text" placeholder="Speak or type field report (e.g., Transformer fire Line 15 + ruptured water main near Mercy Hospital)" />
+        <button class="intake-btn-sm" id="btnMic" title="Live browser voice barge-in">Mic Voice</button>
+        <input id="photoFile" type="file" accept="image/*,.pdf" style="font-size:11px;max-width:170px;color:#8ea0be;" />
+        <label style="font-size:11px;color:#8ea0be;display:flex;align-items:center;gap:4px;">
+          <input type="checkbox" id="chkGemini" /> Live Gemini
+        </label>
+        <button class="primary intake-btn-sm" id="btnIntakeRun">Analyze &amp; Simulate</button>
+      </div>
+      <div class="intake-row">
+        <span style="font-size:11px;color:#8ea0be;">1-Click Field Samples:</span>
+        <button class="intake-btn-sm" data-preset="substation_fire">Substation Fire Photo</button>
+        <button class="intake-btn-sm" data-preset="water_main_rupture">Water Main Break Photo</button>
+        <button class="intake-btn-sm" data-preset="ammonia_hazmat">Ammonia Bus 11 Placard</button>
+      </div>
+      <div class="fault-json" id="faultSpecBox">Upload a damage photo, click a field sample, or speak a radio report to extract structured FaultSpec JSON + EOP-SEISMIC-39 citations.</div>
+      <div class="eop-list" id="eopCitationsBox"></div>
+    </div>
   </div>
   <div class="card">
     <div class="caustic-panel">
@@ -654,6 +701,102 @@ async function loadAll(rerun=false) {
   renderBranches();
 }
 
+async function runIntake(opts = {}) {
+  const badge = document.getElementById('intakeModeBadge');
+  const box = document.getElementById('faultSpecBox');
+  const eopBox = document.getElementById('eopCitationsBox');
+  if (badge) badge.textContent = 'ANALYZING...';
+  const payload = {
+    transcript: opts.transcript != null ? opts.transcript : (document.getElementById('voiceInput').value || ''),
+    preset: opts.preset || '',
+    filename: opts.filename || '',
+    mime_type: opts.mime_type || '',
+    image_b64: opts.image_b64 || '',
+    use_live_gemini: Boolean(document.getElementById('chkGemini') && document.getElementById('chkGemini').checked),
+  };
+  const resp = await (await fetch('/api/intake', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  })).json();
+  if (resp.error) {
+    if (badge) badge.textContent = 'ERROR';
+    if (box) box.textContent = resp.error;
+    return;
+  }
+  const fs = resp.fault_spec;
+  SESS = resp.session;
+  ACTIVE_ID = SESS.winner_plan_id || 'baseline';
+  const win = SESS.winner || {eval: SESS.baseline, title: 'Baseline', rollback_ms: null};
+  if (badge) badge.textContent = String(fs.source_mode || 'LOCAL').toUpperCase();
+  if (box) {
+    box.textContent = JSON.stringify({
+      incident_id: fs.incident_id,
+      severity_label: fs.severity_label,
+      tripped_lines: fs.tripped_lines,
+      tripped_gens: fs.tripped_gens,
+      demand_multiplier: fs.demand_multiplier,
+      water_main_ruptured: fs.water_main_ruptured,
+      hazmat_threat_level: fs.hazmat_threat_level,
+      vision_telemetry: fs.vision_telemetry,
+      confidence: fs.confidence,
+    }, null, 2);
+  }
+  if (eopBox) {
+    const cites = (fs.eop_citations || []).slice(0, 4).map(c => `<div><code>EOP</code> ${c}</div>`).join('');
+    eopBox.innerHTML = cites;
+  }
+  renderMap(win.eval, win.title, win.rollback_ms);
+  renderBranches();
+}
+
+document.getElementById('btnIntakeRun').onclick = async () => {
+  const fileEl = document.getElementById('photoFile');
+  const f = fileEl && fileEl.files && fileEl.files[0];
+  if (f) {
+    const b64 = await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ''));
+      fr.onerror = reject;
+      fr.readAsDataURL(f);
+    });
+    await runIntake({ filename: f.name, mime_type: f.type || 'image/png', image_b64: b64 });
+  } else {
+    await runIntake({});
+  }
+};
+
+document.querySelectorAll('[data-preset]').forEach(btn => {
+  btn.onclick = () => runIntake({ preset: btn.getAttribute('data-preset') || '' });
+});
+
+const micBtn = document.getElementById('btnMic');
+if (micBtn) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    micBtn.textContent = 'Voice (Type)';
+    micBtn.disabled = true;
+  } else {
+    let recog = null;
+    micBtn.onclick = () => {
+      if (recog) { recog.stop(); recog = null; micBtn.textContent = 'Mic Voice'; return; }
+      recog = new SR();
+      recog.lang = 'en-US';
+      recog.interimResults = false;
+      micBtn.textContent = 'Listening...';
+      recog.onresult = (e) => {
+        const text = e.results && e.results[0] && e.results[0][0] ? e.results[0][0].transcript : '';
+        document.getElementById('voiceInput').value = text;
+        micBtn.textContent = 'Mic Voice';
+        recog = null;
+        if (text) runIntake({ transcript: text });
+      };
+      recog.onerror = () => { micBtn.textContent = 'Mic Voice'; recog = null; };
+      recog.onend = () => { micBtn.textContent = 'Mic Voice'; recog = null; };
+      recog.start();
+    };
+  }
+}
+
 document.getElementById('btnReplay').onclick = replaySequence;
 document.getElementById('btnRerun').onclick = () => loadAll(true);
 document.getElementById('btnPromote').onclick = async () => {
@@ -714,6 +857,32 @@ class DisasterStateStore:
                 )
             return self._latest_session
 
+    def run_multimodal_intake(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        raw_b64 = str(req.get("image_b64") or "").strip()
+        image_bytes: Optional[bytes] = None
+        if raw_b64:
+            try:
+                image_bytes = decode_base64_payload(raw_b64)
+            except Exception as exc:
+                raise ValueError(f"invalid base64 image payload: {exc}") from exc
+        spec = extract_fault_spec(
+            transcript=str(req.get("transcript") or ""),
+            image_bytes=image_bytes,
+            filename=str(req.get("filename") or ""),
+            mime_type=str(req.get("mime_type") or ""),
+            preset=str(req.get("preset") or ""),
+            use_live_gemini=bool(req.get("use_live_gemini", False)) and not self.offline,
+        )
+        with self._lock:
+            sess = run_disaster_rollback_session(
+                live_usgs=not self.offline,
+                live_pubchem=not self.offline,
+                live_gemini=False,
+                custom_fault_spec=spec,
+            )
+            self._latest_session = sess
+        return {"fault_spec": spec.to_dict(), "session": sess}
+
     def promote(self, plan_id: str, operator: str) -> Dict[str, Any]:
         sess = self.get_or_run_session(force_rerun=False)
         branch = next((b for b in sess["branches"] if b["plan_id"] == plan_id and b["eval"]["passed"]), None)
@@ -764,6 +933,8 @@ def make_server(host: str, port: int, store: DisasterStateStore) -> ThreadingHTT
                 self._send_json(HTTPStatus.OK, store.get_topology())
             elif self.path == "/api/session":
                 self._send_json(HTTPStatus.OK, store.get_or_run_session(force_rerun=False))
+            elif self.path == "/api/eop":
+                self._send_json(HTTPStatus.OK, {"eop_id": "EOP-SEISMIC-39", "sections": EOP_SECTIONS, "presets": list(SAMPLE_INCIDENT_PRESETS.keys())})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
@@ -772,6 +943,13 @@ def make_server(host: str, port: int, store: DisasterStateStore) -> ThreadingHTT
             body = self.rfile.read(n) if n > 0 else b"{}"
             if self.path == "/api/run":
                 self._send_json(HTTPStatus.OK, store.get_or_run_session(force_rerun=True))
+            elif self.path == "/api/intake":
+                try:
+                    req = json.loads(body.decode("utf-8") or "{}")
+                    res = store.run_multimodal_intake(req if isinstance(req, dict) else {})
+                    self._send_json(HTTPStatus.OK, res)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             elif self.path == "/api/promote":
                 try:
                     req = json.loads(body.decode("utf-8") or "{}")
@@ -798,15 +976,38 @@ def run_selftest() -> int:
                 html = r.read()
                 assert r.status == 200 and b"ROLLBACK FOR" in html
                 assert b"causticCanvas" in html and b"updateCausticCore" in html
+                assert b"intakePanel" in html and b"/api/intake" in html
                 assert b"https://" not in html and b"http://" not in html
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/eop", timeout=5) as r:
+                eop = json.loads(r.read())
+                assert eop["eop_id"] == "EOP-SEISMIC-39" and len(eop["sections"]) >= 8
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/topology", timeout=5) as r:
                 topo = json.loads(r.read())
                 assert len(topo["nodes"]) == 39 and len(topo["edges"]) == 35
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/session", timeout=20) as r:
-                sess = json.loads(r.read())
+            sample_b64 = __import__("base64").b64encode(generate_sample_incident_png("substation_fire")).decode("ascii")
+            intake_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/intake",
+                data=json.dumps({
+                    "transcript": "Transformer fire Line 15 and ruptured P_MAIN_1 feeding Mercy Hospital",
+                    "filename": "substation_fire.png",
+                    "mime_type": "image/png",
+                    "image_b64": sample_b64,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(intake_req, timeout=20) as r:
+                intake_res = json.loads(r.read())
+                assert intake_res["fault_spec"]["vision_telemetry"]["parsed"] is True
+                assert intake_res["fault_spec"]["vision_telemetry"]["fire_thermal_ratio"] > 0.08
+                assert len(intake_res["fault_spec"]["eop_citations"]) >= 4
+                sess = intake_res["session"]
                 assert sess["winner_plan_id"] == "branch_6_optimal_coordinated"
                 assert sess["metrics"]["rolled_back_count"] == 4
                 assert sess["metrics"]["critical_survival_after_pct"] == 100.0
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/session", timeout=20) as r:
+                sess = json.loads(r.read())
+                assert sess["winner_plan_id"] == "branch_6_optimal_coordinated"
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/promote",
                 data=json.dumps({"plan_id": sess["winner_plan_id"], "operator": "selftest"}).encode("utf-8"),

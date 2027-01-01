@@ -29,6 +29,7 @@ from disaster_twin import (
     fetch_live_usgs_events,
     fetch_pubchem_hazmat,
 )
+from multimodal_intake import FaultSpec, apply_fault_spec_to_scenario
 
 UTILITY_EOP_EXCERPT = """
 REGIONAL UTILITY EMERGENCY OPERATING PROCEDURE (EOP-SEISMIC-39)
@@ -193,12 +194,15 @@ def run_disaster_rollback_session(
     event_index: int = 0,
     pdf_or_image_path: Optional[str] = None,
     work_root: Optional[Path] = None,
+    custom_fault_spec: Optional[FaultSpec] = None,
 ) -> Dict[str, Any]:
     """Execute full speculative rollback workflow inside isolated hardlink CoW sandboxes."""
     t_start = time.perf_counter()
     usgs_events = fetch_live_usgs_events(limit=5) if live_usgs else [build_seismic_scenario().__dict__]
     chosen_ev = usgs_events[min(event_index, len(usgs_events) - 1)]
     scenario = build_seismic_scenario(chosen_ev)
+    if custom_fault_spec is not None:
+        scenario = apply_fault_spec_to_scenario(scenario, custom_fault_spec)
     hazmat = fetch_pubchem_hazmat("ammonia") if live_pubchem else fetch_pubchem_hazmat("ammonia", timeout_s=0.01)
 
     baseline = evaluate_disaster_plan(scenario, None, hazmat)
@@ -302,6 +306,7 @@ def run_disaster_rollback_session(
         summary = {
             "planner_mode": planner_mode,
             "scenario": asdict(scenario),
+            "fault_spec": custom_fault_spec.to_dict() if custom_fault_spec is not None else None,
             "usgs_events_available": usgs_events,
             "hazmat": hazmat,
             "baseline": baseline,
